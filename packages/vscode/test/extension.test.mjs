@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
     workspaceFolders: [],
     stat: vi.fn(),
     readFile: vi.fn(),
+    agentControl: 'ask',
 }));
 
 vi.mock('vscode', () => ({
@@ -54,7 +55,10 @@ vi.mock('vscode', () => ({
     workspace: {
         get workspaceFolders() { return mocks.workspaceFolders; },
         fs: { stat: mocks.stat, readFile: mocks.readFile },
-        getConfiguration: () => ({ get: (_key, fallback) => mocks.mode ?? fallback, update: mocks.update }),
+        getConfiguration: () => ({
+            get: (key, fallback) => key === 'presets.displayMode' ? mocks.mode ?? fallback : mocks.agentControl ?? fallback,
+            update: mocks.update,
+        }),
         onDidChangeConfiguration: (handler) => {
             mocks.onConfiguration = handler;
             return { dispose() {} };
@@ -96,6 +100,7 @@ describe('preset settings and actions', () => {
     let api;
     let context;
     let webview;
+    let stateListeners;
 
     beforeEach(async () => {
         vi.clearAllMocks();
@@ -103,6 +108,7 @@ describe('preset settings and actions', () => {
         mocks.pickers = [];
         mocks.finish = null;
         mocks.mode = 'full';
+        mocks.agentControl = 'ask';
         mocks.workspaceFolders = [{ uri: { fsPath: '/app' } }];
         mocks.stat.mockResolvedValue({});
         mocks.readFile.mockResolvedValue(Buffer.from(JSON.stringify({ packageManager: 'yarn@4.18.1' })));
@@ -137,17 +143,29 @@ describe('preset settings and actions', () => {
             return picker;
         });
         const exit = Promise.withResolvers();
+        stateListeners = new Set();
         client = {
             session: {
                 initialSelection: SELECTION,
                 choices: {
                     portals: [{ label: 'SSO', value: 'sso' }, { label: 'Coordinator', value: 'coordinator' }],
-                    stackModes: [{ label: 'Dev API', value: 'frontend-dev-api' }],
+                    stackModes: [
+                        { label: 'Dev API', value: 'frontend-dev-api' },
+                        { label: 'Local data', value: 'fullstack-local-db' },
+                    ],
                     existingServerModes: [{ label: 'Reuse', value: 'reuse' }],
                 },
             },
             exitPromise: exit.promise,
-            onState: () => () => {},
+            onState(listener) {
+                stateListeners.add(listener);
+                if (this.lastSnapshot) listener(this.lastSnapshot);
+                return () => stateListeners.delete(listener);
+            },
+            emitState(...targets) {
+                this.lastSnapshot = { targets };
+                for (const listener of stateListeners) listener(this.lastSnapshot);
+            },
             onLog: () => () => {},
             onError: () => () => {},
             request: vi.fn().mockResolvedValue({}),
@@ -161,6 +179,7 @@ describe('preset settings and actions', () => {
         ]);
         context = {
             subscriptions: [], extensionUri: { fsPath: '/extension' }, extensionMode: 3,
+            extension: { packageJSON: { version: '0.1.9' } },
             workspaceState: {
                 get: (key, fallback) => storage.get(key) ?? fallback,
                 update: async (key, value) => {
@@ -199,6 +218,241 @@ describe('preset settings and actions', () => {
         expect(mocks.connect).not.toHaveBeenCalled();
     });
 
+    test('exposes a versioned read API and registers agent commands without connecting', async () => {
+        expect(api.agentApi.version).toBe(1);
+        await expect(api.agentApi.getState()).resolves.toMatchObject({
+            ok: true,
+            data: { phase: 'idle', connected: false, running: false },
+            revision: expect.any(Number),
+        });
+        await expect(mocks.commands.get('ccPortalLauncher.agent.getChoices')()).resolves.toMatchObject({
+            ok: true, data: null,
+        });
+        const { contributes } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+        const prefix = 'ccPortalLauncher.agent.';
+        const expected = Object.keys(api.agentApi).filter((key) => key !== 'version').map((key) => prefix + key).sort();
+        const agentCommands = (commands) => commands.filter((command) => command.startsWith(prefix)).sort();
+        expect(agentCommands([...mocks.commands.keys()])).toEqual(expected);
+        expect(agentCommands(contributes.commands.map(({ command }) => command))).toEqual(expected);
+        const hidden = contributes.menus.commandPalette.filter(({ when }) => when === 'false');
+        expect(agentCommands(hidden.map(({ command }) => command))).toEqual(expected);
+        expect(mocks.connect).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        ['launch', { saved: true, presetId: 'daily' }],
+        ['launch', { saved: true, selection: SELECTION }],
+        ['target', { targetId: 'sso', action: 'logs' }],
+        ['addBackend', { module: 'api', runMode: 'vs', watch: true }],
+        ['waitFor', { targets: [] }],
+        ['waitFor', { timeoutMs: 120001 }],
+        ['getLogs', { since: -1 }],
+        ['getLogs', { limit: 201 }],
+        ['deletePreset', { presetId: 'daily', extra: true }],
+    ])('agent command %s rejects invalid input %j without side effects', async (method, options) => {
+        mocks.agentControl = 'allow';
+        const result = await mocks.commands.get(`ccPortalLauncher.agent.${method}`)(options);
+        expect(result).toEqual({
+            ok: false, error: { code: 'INVALID_ARGUMENT', message: expect.any(String), retryable: false },
+            revision: expect.any(Number),
+        });
+        expect(mocks.connect).not.toHaveBeenCalled();
+        expect(client.request).not.toHaveBeenCalled();
+        expect(storage.get('ccPortalLauncher.presets')).toEqual([PRESET]);
+        expect(mocks.error).not.toHaveBeenCalled();
+    });
+
+    test('agent state reads are detached and revisions track changes, not polls or duplicate events', async () => {
+        const agent = api.agentApi;
+        const idle = await agent.getState();
+        mocks.agentControl = 'allow';
+        await agent.launch({ saved: true });
+        client.emitState({ id: 'sso', status: 'starting' });
+        const starting = await agent.getState();
+        expect(starting.revision).toBeGreaterThan(idle.revision);
+        starting.data.snapshot.targets[0].status = 'failed';
+        starting.data.selection.portals.length = 0;
+        starting.data.choices.portals.length = 0;
+        const again = await mocks.commands.get('ccPortalLauncher.agent.getState')();
+        expect(again.revision).toBe(starting.revision);
+        expect(again.data).toMatchObject({
+            phase: 'running', running: true, connected: true,
+            snapshot: { targets: [{ id: 'sso', status: 'starting' }] },
+            selection: { portals: ['sso'] }, choices: { portals: [{ value: 'sso' }, { value: 'coordinator' }] },
+        });
+        client.emitState({ id: 'sso', status: 'starting' });
+        expect((await agent.getState()).revision).toBe(starting.revision);
+        client.emitState({ id: 'sso', status: 'ready' });
+        expect((await agent.getState()).revision).toBeGreaterThan(starting.revision);
+    });
+
+    test('waitFor resolves only the requested targets and unsubscribes on success or failure', async () => {
+        await mocks.commands.get('ccPortalLauncher.launchSaved')();
+        mocks.agentControl = 'off';
+        const agent = api.agentApi;
+        const count = stateListeners.size;
+        const waiting = agent.waitFor({ targets: ['sso'] });
+        expect(stateListeners.size).toBe(count + 1);
+        client.emitState({ id: 'sso', status: 'starting' }, { id: 'admin', status: 'ready' });
+        expect(stateListeners.size).toBe(count + 1);
+        const ready = { id: 'sso', status: 'ready' };
+        client.emitState(ready, { id: 'admin', status: 'starting' });
+        await expect(waiting).resolves.toEqual({
+            ok: true, data: { targets: [ready] }, revision: (await agent.getState()).revision,
+        });
+        expect(stateListeners.size).toBe(count);
+        const all = agent.waitFor();
+        client.emitState(ready, { id: 'admin', status: 'failed' });
+        await expect(all).resolves.toMatchObject({ ok: false, error: { code: 'TARGET_FAILED', retryable: true } });
+        await expect(agent.waitFor({ targets: ['unknown'] })).resolves.toMatchObject({
+            ok: false, error: { code: 'NOT_FOUND', retryable: false },
+        });
+        expect(stateListeners.size).toBe(count);
+        expect(mocks.warning).not.toHaveBeenCalled();
+    });
+
+    test('waitFor expires at its requested deadline and releases its subscription', async () => {
+        await mocks.commands.get('ccPortalLauncher.launchSaved')();
+        const count = stateListeners.size;
+        vi.useFakeTimers();
+        try {
+            const waiting = api.agentApi.waitFor({ timeoutMs: 120000 });
+            await vi.advanceTimersByTimeAsync(119999);
+            expect(stateListeners.size).toBe(count + 1);
+            await vi.advanceTimersByTimeAsync(1);
+            await expect(waiting).resolves.toMatchObject({ ok: false, error: { code: 'TIMEOUT', retryable: true } });
+            expect(stateListeners.size).toBe(count);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    test('approved target and session commands respect live target state and host payloads', async () => {
+        mocks.agentControl = 'allow';
+        const agent = api.agentApi;
+        await agent.launch({ saved: true });
+        client.request.mockClear();
+        const restart = { targetId: 'sso', action: 'restart' };
+        client.emitState({ id: 'sso', status: 'starting' });
+        await expect(agent.target(restart)).resolves.toMatchObject({ ok: false, error: { code: 'TARGET_ACTION_NOT_ALLOWED' } });
+        expect(client.request).not.toHaveBeenCalled();
+        client.emitState({ id: 'sso', status: 'ready' });
+        await expect(agent.target(restart)).resolves.toMatchObject({ ok: true });
+        await expect(agent.restartAll()).resolves.toMatchObject({ ok: true });
+        await expect(agent.stop()).resolves.toMatchObject({ ok: true });
+        expect(client.request.mock.calls).toEqual([
+            ['command.target.restart', { targetId: 'sso' }],
+            ['command.session.restart-all'],
+            ['command.session.shutdown', { cause: 'quit', reason: expect.any(String) }],
+        ]);
+    });
+
+    test('adding a backend changes selection only on host acceptance and cannot double-add', async () => {
+        mocks.agentControl = 'allow';
+        client.session.choices.backendModules = [{ value: 'api' }, { value: 'patients' }];
+        const agent = api.agentApi;
+        await agent.launch({ selection: { ...SELECTION, stackMode: 'fullstack-local-db', backendModules: ['api'] } });
+        const request = { module: 'patients', runMode: 'background', watch: true };
+        client.request.mockClear().mockRejectedValueOnce(Object.assign(new Error('Busy'), { code: 'BUSY', retryable: true }));
+        await expect(agent.addBackend(request)).resolves.toMatchObject({ ok: false, error: { code: 'BUSY', retryable: true } });
+        expect((await agent.getState()).data.selection.backendModules).toEqual(['api']);
+        await expect(agent.addBackend(request)).resolves.toMatchObject({
+            ok: true, data: { selection: { backendModules: ['api', 'patients'], backendWatchModules: ['patients'] } },
+        });
+        await expect(agent.addBackend(request)).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_SELECTION' } });
+        expect(client.request.mock.calls).toEqual([['command.backend.add', request], ['command.backend.add', request]]);
+    });
+
+    test('an approved agent launch reports missing prerequisites without starting setup or targets', async () => {
+        mocks.warning.mockResolvedValueOnce('Allow Once');
+        client.hello = { capabilities: { commands: ['setup.check'] } };
+        client.request.mockResolvedValueOnce({ ready: false, missing: [{ name: 'Podman' }], guide: 'Install Podman' });
+        await expect(api.agentApi.launch({ saved: true })).resolves.toMatchObject({
+            ok: false, error: { code: 'SETUP_REQUIRED', message: 'Install Podman', retryable: false },
+        });
+        expect(client.request.mock.calls.map(([type]) => type)).toEqual(['command.setup.check']);
+        expect(mocks.executeTask).not.toHaveBeenCalled();
+        expect(mocks.warning).toHaveBeenCalledOnce();
+        expect(api.phase).toBe('idle');
+    });
+
+    test('agent mutations ask for approval, then launch only a validated selection when allowed', async () => {
+        const selection = {
+            portals: ['sso'], stackMode: 'frontend-dev-api', existingServerMode: 'reuse',
+            buildMode: 'dev', autoOpen: false,
+        };
+        await expect(api.agentApi.launch({ selection })).resolves.toMatchObject({
+            ok: false, error: { code: 'NEEDS_APPROVAL' },
+        });
+        expect(mocks.connect).not.toHaveBeenCalled();
+
+        mocks.agentControl = 'allow';
+        await expect(api.agentApi.launch({ selection })).resolves.toMatchObject({
+            ok: true,
+            data: { accepted: true, source: 'selection' },
+        });
+        expect(client.request).toHaveBeenCalledWith('command.launch', {
+            source: 'selection',
+            selection: {
+                portals: ['sso'],
+                stackMode: 'frontend-dev-api',
+                backendRunMode: 'background',
+                backendModules: [],
+                visualStudioModules: [],
+                backendWatchModules: [],
+                buildMode: 'dev',
+                existingServerMode: 'reuse',
+                verbose: false,
+                autoOpen: false,
+            },
+        });
+    });
+
+    test('agent selection errors are structured and do not reach the launcher', async () => {
+        mocks.agentControl = 'allow';
+        await expect(api.agentApi.launch({
+            selection: { portals: ['not-a-portal'], stackMode: 'frontend-dev-api' },
+        })).resolves.toMatchObject({
+            ok: false, error: { code: 'INVALID_SELECTION' },
+        });
+        expect(client.request).not.toHaveBeenCalledWith('command.launch', expect.anything());
+    });
+
+    test('agents can save, rename, and delete custom presets while starter presets remain read-only', async () => {
+        mocks.agentControl = 'allow';
+        const selection = {
+            portals: ['sso'], stackMode: 'frontend-dev-api', existingServerMode: 'reuse',
+            buildMode: 'dev', autoOpen: false,
+        };
+        await api.agentApi.launch({ selection });
+
+        const saved = await api.agentApi.savePreset({ name: 'Agent daily' });
+        expect(saved).toMatchObject({
+            ok: true, data: { preset: { id: 'agent-daily', selection: expect.objectContaining({ portals: ['sso'] }) } },
+        });
+        saved.data.preset.selection.portals.length = 0;
+        const renamed = await api.agentApi.renamePreset({ presetId: 'agent-daily', name: 'Agent weekday' });
+        expect(renamed).toMatchObject({
+            ok: true, data: { preset: { id: 'agent-weekday', name: 'Agent weekday', selection: { portals: ['sso'] } } },
+        });
+        renamed.data.preset.name = 'Changed by caller';
+        expect((await api.agentApi.getPresets()).data).toContainEqual(expect.objectContaining({
+            id: 'agent-weekday', name: 'Agent weekday',
+        }));
+        expect(storage.get('ccPortalLauncher.usage').used).toHaveProperty('agent-weekday');
+
+        await expect(api.agentApi.renamePreset({
+            presetId: 'builtin-all-dev-api', name: 'Changed starter',
+        })).resolves.toMatchObject({
+            ok: false, error: { code: 'PRESET_READ_ONLY' },
+        });
+        await expect(api.agentApi.deletePreset({ presetId: 'agent-weekday' })).resolves.toMatchObject({
+            ok: true, data: { deleted: true, presetId: 'agent-weekday' },
+        });
+        expect(storage.get('ccPortalLauncher.presets')).toEqual([PRESET]);
+        expect(storage.get('ccPortalLauncher.usage').used).not.toHaveProperty('agent-weekday');
+    });
+
     test.each([
         ['/app', '/app/Portals'],
         ['/app/Portals', '/app/Portals'],
@@ -211,7 +465,7 @@ describe('preset settings and actions', () => {
         });
         await mocks.commands.get('ccPortalLauncher.preset.launch')({ presetId: 'builtin-all-dev-api' });
         expect(mocks.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-            hostPath, cwd: portals,
+            hostPath, cwd: portals, clientInfo: { name: 'cc-portals-vscode', version: '0.1.9' },
         }));
         expect(api.phase).toBe('running');
         expect(client.request).toHaveBeenCalledWith('command.launch', expect.objectContaining({ source: 'selection' }));
@@ -373,12 +627,23 @@ describe('preset settings and actions', () => {
 
     test('updates user settings and rerenders the dashboard without connecting a host', async () => {
         await receive({ type: 'setting', key: 'presets.displayMode', value: 'compact' });
+        await new Promise((resolve) => setTimeout(resolve, 70));
         expect(mocks.update).toHaveBeenCalledWith('presets.displayMode', 'compact', 1);
         expect(posted).toHaveBeenLastCalledWith(expect.objectContaining({
             type: 'render', view: expect.objectContaining({ presetDisplay: 'compact' }),
         }));
         expect(mocks.connect).not.toHaveBeenCalled();
         expect(api.dashboard.presetDisplay).toBe('compact');
+    });
+
+    test('coalesces bursts of dashboard state renders', async () => {
+        posted.mockClear();
+        for (let index = 0; index < 5; index += 1) {
+            mocks.onConfiguration({ affectsConfiguration: (key) => key === 'ccPortalLauncher.presets.displayMode' });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        expect(posted).toHaveBeenCalledTimes(1);
+        expect(posted).toHaveBeenCalledWith(expect.objectContaining({ type: 'render' }));
     });
 
     test.each(['idle', 'running'])('the title-bar gear opens display settings without configuring or disrupting a session (%s)', async (phase) => {

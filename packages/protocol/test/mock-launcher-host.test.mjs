@@ -36,6 +36,37 @@ test('mock host speaks a real cc.portals.launcher v1 handshake', async () => {
     child.kill();
 });
 
+test('mock host assigns an independent monotonic sequence to every message', async () => {
+    const child = spawnMockHost();
+    const messages = [];
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+        buffer += chunk;
+        let newline;
+        while ((newline = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (line) messages.push(JSON.parse(line));
+        }
+    });
+    const client = createProtocolClient({
+        input: child.stdout,
+        output: child.stdin,
+        errorInput: child.stderr,
+    });
+    try {
+        await client.connect();
+        await client.shutdown('quit', 'sequence test complete');
+        await client.exitPromise;
+        expect(messages.length).toBeGreaterThan(2);
+        expect(messages.map(({ seq }) => seq)).toEqual(messages.map((_, index) => index + 1));
+    } finally {
+        client.close();
+        child.kill();
+    }
+});
+
 test('mock host simulates missing prerequisites and a successful setup recheck', async () => {
     const child = spawnMockHost(['--setup-required']);
     const client = createProtocolClient({ input: child.stdout, output: child.stdin, errorInput: child.stderr });

@@ -28,6 +28,19 @@ await esbuild.build({
     logLevel: 'warning',
 });
 
+await esbuild.build({
+    entryPoints: [path.join(root, 'src', 'mcp-bridge.mjs')],
+    outfile: path.join(dist, 'mcp-bridge.mjs'),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    minify: production,
+    sourcemap: !production,
+    sourcesContent: false,
+    logLevel: 'warning',
+});
+
 // The webview loads plain files from dist/webview, which is its only localResourceRoot.
 // Resolve through Node so this works whether workspaces hoist @vscode/codicons or not.
 const codicons = path.dirname(createRequire(import.meta.url).resolve('@vscode/codicons/dist/codicon.css'));

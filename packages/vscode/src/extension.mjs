@@ -4,10 +4,12 @@ import os from 'node:os';
 import * as vscode from 'vscode';
 
 import { connectToLauncherHost, ensureLauncherSetup, reconnectToLauncherHost, stackModeSupportsVisualStudio } from '@cc-dayers/portal-protocol';
+import { validateLaunchSelection } from '@cc-dayers/portal-protocol/selection';
+import { AgentApiError, createAgentApi, createLogBuffer } from './agent-api.mjs';
+import { createAgentIpcServer } from './agent-ipc.mjs';
 import * as model from './launcher-model.mjs';
 import { createUpdateCommand } from './extension-updates.mjs';
 
-const CLIENT_INFO = { name: 'cc-portals-vscode', version: '0.0.1' };
 const VIEW_ID = 'ccPortalLauncher.dashboard';
 const PRESETS_KEY = 'ccPortalLauncher.presets';
 const USAGE_KEY = 'ccPortalLauncher.usage';
@@ -61,9 +63,17 @@ export async function runSetupTask(terminal, { name = 'Launcher prerequisite set
 
 export async function activate(context) {
     const output = vscode.window.createOutputChannel('CareContinuity Portal Launcher', { log: true });
+    const clientInfo = {
+        name: 'cc-portals-vscode',
+        version: context.extension?.packageJSON?.version ?? '0.0.0',
+    };
     const state = { phase: 'idle', snapshot: null, selection: null, sessionName: '', error: null };
+    const logs = createLogBuffer();
     let webviewView;
     let connecting;
+    let renderTimer;
+    let agentRevision = 0;
+    let agentStateSignature = '';
 
     const getPresets = () => context.workspaceState.get(PRESETS_KEY, []);
     const setPresets = async (presets) => {
@@ -88,6 +98,7 @@ export async function activate(context) {
     }
 
     function render() {
+        getAgentState();
         if (!webviewView) return;
         const targets = state.snapshot?.targets ?? [];
         const failed = targets.filter((target) => target.status === 'failed').length;
@@ -98,10 +109,12 @@ export async function activate(context) {
                 ? 'Disconnected'
                 : state.snapshot ? model.sessionLabel(state.snapshot) : 'Connecting';
         if (!webviewView.visible) return;
-        void webviewView.webview.postMessage({
-            type: 'render',
-            view: dashboardView(),
-        });
+        if (renderTimer) return;
+        renderTimer = setTimeout(() => {
+            renderTimer = undefined;
+            if (!webviewView?.visible) return;
+            void webviewView.webview.postMessage({ type: 'render', view: dashboardView() });
+        }, 50);
     }
 
     function setPhase(phase, patch = {}) {
@@ -110,10 +123,29 @@ export async function activate(context) {
         render();
     }
 
-    async function connect() {
+    function getAgentState() {
+        const view = {
+            phase: state.phase,
+            connected: Boolean(activeSession),
+            running: Boolean(activeSession?.launched),
+            selection: state.selection,
+            sessionName: state.sessionName,
+            snapshot: state.snapshot,
+            error: state.error,
+            choices: activeSession?.client.session?.choices ?? null,
+        };
+        const signature = JSON.stringify(view);
+        if (signature !== agentStateSignature) {
+            agentStateSignature = signature;
+            agentRevision += 1;
+        }
+        return view;
+    }
+
+    async function connect({ agent = false } = {}) {
         if (activeSession) return activeSession;
         if (connecting) return connecting;
-        connecting = openConnection();
+        connecting = openConnection({ agent });
         try {
             return await connecting;
         } finally {
@@ -121,11 +153,12 @@ export async function activate(context) {
         }
     }
 
-    async function openConnection() {
+    async function openConnection({ agent = false } = {}) {
         const saved = context.workspaceState.get(SESSION_KEY);
         const hostUri = await findLauncherHost();
         if (!hostUri) {
-            throw new Error('Open the application repository or Portals folder containing scripts/portal-launcher-host.mjs.');
+            const message = 'Open the application repository or Portals folder containing scripts/portal-launcher-host.mjs.';
+            throw agent ? new AgentApiError('NO_LAUNCHER_HOST', message) : new Error(message);
         }
 
         const hostPath = resolveHostPath(context, hostUri);
@@ -135,7 +168,7 @@ export async function activate(context) {
             if (saved.hostPath !== hostPath) throw new Error('The saved launcher belongs to a different application workspace. Forget the session before launching here.');
             const token = await context.secrets.get(`${SESSION_TOKEN_KEY}.${saved.sessionId}`);
             if (!token) throw new Error('The saved launcher connection key is missing. Forget the session before launching again.');
-            client = await reconnectToLauncherHost({ ...saved, token, clientInfo: CLIENT_INFO });
+            client = await reconnectToLauncherHost({ ...saved, token, clientInfo });
         } else {
             const id = crypto.randomUUID();
             const endpoint = process.platform === 'win32'
@@ -146,13 +179,19 @@ export async function activate(context) {
                 hostPath,
                 cwd: path.dirname(path.dirname(hostPath)),
                 runtimePath: 'node',
-                clientInfo: CLIENT_INFO,
+                clientInfo,
                 persistentSession: { endpoint, token },
             };
             try {
                 client = await connectToLauncherHost(options);
             } catch (error) {
                 if (hostPath !== hostUri.fsPath || !isMissingLauncherPackage(error)) throw error;
+                if (agent) {
+                    throw new AgentApiError(
+                        'SETUP_REQUIRED',
+                        `Install the launcher workspace dependencies with corepack yarn install in ${options.cwd}.`,
+                    );
+                }
                 const projectUri = vscode.Uri.joinPath(hostUri, '..', '..');
                 const manifest = await readYarnProject(projectUri);
                 if (!manifest) throw error;
@@ -189,6 +228,7 @@ export async function activate(context) {
         }
         const session = { client, launched: client.session?.running === true, reference, disposables: [] };
         activeSession = session;
+        render();
         if (session.launched) {
             setPhase('running', {
                 selection: client.session.runningSelection,
@@ -201,7 +241,10 @@ export async function activate(context) {
                 state.snapshot = snapshot;
                 render();
             }),
-            client.onLog((entry) => writeLog(output, entry)),
+            client.onLog((entry) => {
+                logs.push(entry);
+                writeLog(output, entry);
+            }),
             client.onError((error) => {
                 output.error(error?.message || 'Launcher protocol error');
                 state.error = error?.message || 'Launcher protocol error';
@@ -253,26 +296,47 @@ export async function activate(context) {
         if (session.reference) await clearSessionReference();
     }
 
-    async function launch({ source, selection, name, presetId = null }) {
-        if (activeSession?.launched) throw new Error('A launcher session is already running.');
-        if (connecting || state.phase === 'connecting') throw new Error('The launcher is already connecting.');
+    async function launch({ source, selection, name, presetId = null, agent = false }) {
+        if (activeSession?.launched) {
+            throw new AgentApiError('SESSION_RUNNING', 'A launcher session is already running.');
+        }
+        if (connecting || state.phase === 'connecting') {
+            throw new AgentApiError('BUSY', 'The launcher is already connecting.', { retryable: true });
+        }
         setPhase('connecting', { error: null, snapshot: null, sessionName: name });
         let session;
         try {
-            session = await connect();
+            session = await connect({ agent });
             if (!session) {
                 setPhase('idle', { sessionName: '' });
+                return false;
+            }
+            if (session.launched) {
+                if (agent) return true;
                 return;
             }
-            if (session.launched) return;
+            const choices = session.client.session?.choices;
             const resolved =
                 source === 'saved'
                     ? session.client.session?.initialSelection
-                    : model.resolvePresetSelection(selection, session.client.session?.choices);
-            const summary = model.selectionSummary(resolved, session.client.session?.choices);
+                    : agent
+                        ? validateLaunchSelection(
+                            selection?.portals === 'all'
+                                ? { ...selection, portals: (choices?.portals ?? []).map((choice) => choice.value) }
+                                : selection,
+                            choices,
+                        )
+                        : model.resolvePresetSelection(selection, choices);
+            const summary = model.selectionSummary(resolved, choices);
             const launchName = name || summary || 'Last launch';
             const payload = source === 'saved' ? { source: 'saved' } : { source: 'selection', selection: resolved };
             const ready = await ensureLauncherSetup(session.client, payload, async (setup) => {
+                if (agent) {
+                    throw new AgentApiError(
+                        'SETUP_REQUIRED',
+                        setup.guide || 'Launcher prerequisites are missing; complete setup in VS Code before launching.',
+                    );
+                }
                 output.info(setup.guide || 'Launcher setup is required.');
                 const choice = await vscode.window.showWarningMessage(
                     `Launcher setup needs: ${(setup.missing ?? []).map((tool) => tool.name).join(', ')}. Open setup in a terminal? Installation requires your confirmation.`,
@@ -285,7 +349,7 @@ export async function activate(context) {
             if (!ready) {
                 await disconnectIdle(session);
                 setPhase('idle', { snapshot: null, selection: null, sessionName: '', error: null });
-                return;
+                return false;
             }
             session.launched = true;
             if (session.reference) {
@@ -299,6 +363,7 @@ export async function activate(context) {
             );
             setPhase('running');
             await setUsage(model.recordUse(getUsage(), presetId, Date.now(), { name: launchName, summary }));
+            return true;
         } catch (error) {
             if (session) {
                 if (session.reference && session.launched) {
@@ -312,6 +377,7 @@ export async function activate(context) {
             setPhase(context.workspaceState.get(SESSION_KEY) ? 'disconnected' : 'idle', {
                 snapshot: null, selection: null, error: error?.message || String(error),
             });
+            throw error;
         }
     }
 
@@ -533,6 +599,8 @@ export async function activate(context) {
         configure: () => configure(),
         showSettings: async () => {
             await vscode.commands.executeCommand(`${VIEW_ID}.focus`);
+            if (renderTimer) clearTimeout(renderTimer);
+            renderTimer = undefined;
             await webviewView?.webview.postMessage({ type: 'settings', view: dashboardView() });
         },
         editSession,
@@ -569,6 +637,292 @@ export async function activate(context) {
             ]),
         ),
     };
+
+    async function agentLaunch(options) {
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Launch options must be an object.');
+        }
+        if (Object.keys(options).some((key) => !['saved', 'presetId', 'selection', 'name'].includes(key))) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Launch options contain unsupported fields.');
+        }
+        const choices = [
+            options.saved === true,
+            typeof options.presetId === 'string',
+            options.selection !== undefined,
+        ].filter(Boolean).length;
+        if (choices !== 1) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Specify exactly one of saved, presetId, or selection.');
+        }
+        if (options.saved === true) {
+            await launch({ source: 'saved', agent: true });
+            return { accepted: true, source: 'saved' };
+        }
+        if (options.presetId !== undefined) {
+            if (!options.presetId || typeof options.presetId !== 'string') {
+                throw new AgentApiError('INVALID_ARGUMENT', 'presetId must be a non-empty string.');
+            }
+            const preset = model.findPreset(getPresets(), options.presetId);
+            if (!preset) throw new AgentApiError('NOT_FOUND', 'That preset no longer exists.');
+            await launch({
+                source: 'selection',
+                selection: preset.selection,
+                name: preset.name,
+                presetId: preset.id,
+                agent: true,
+            });
+            return { accepted: true, source: 'preset', presetId: preset.id };
+        }
+        if (options.name !== undefined && typeof options.name !== 'string') {
+            throw new AgentApiError('INVALID_ARGUMENT', 'name must be a string.');
+        }
+        await launch({
+            source: 'selection',
+            selection: options.selection,
+            name: options.name,
+            agent: true,
+        });
+        return { accepted: true, source: 'selection' };
+    }
+
+    async function agentTarget(options) {
+        if (!options || typeof options.targetId !== 'string' || typeof options.action !== 'string') {
+            throw new AgentApiError('INVALID_ARGUMENT', 'targetId and action are required.');
+        }
+        if (Object.keys(options).some((key) => !['targetId', 'action'].includes(key))) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Target options contain unsupported fields.');
+        }
+        if (!['open', 'start', 'stop', 'restart'].includes(options.action)) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Supported target actions are open, start, stop, and restart.');
+        }
+        if (!options.targetId || !model.isAllowedTargetAction(state.snapshot, options.targetId, options.action)) {
+            throw new AgentApiError('TARGET_ACTION_NOT_ALLOWED', `Cannot ${options.action} target "${options.targetId}" in its current state.`);
+        }
+        const result = await requireRunningSession().client.request(
+            `command.target.${options.action}`,
+            { targetId: options.targetId },
+        );
+        return result;
+    }
+
+    async function agentAddBackend(options) {
+        if (!options || typeof options.module !== 'string' ||
+            !['background', 'vs'].includes(options.runMode) ||
+            (options.watch !== undefined && typeof options.watch !== 'boolean')) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'module, runMode, and an optional boolean watch are required.');
+        }
+        if (Object.keys(options).some((key) => !['module', 'runMode', 'watch'].includes(key))) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Backend options contain unsupported fields.');
+        }
+        if (options.runMode === 'vs' && options.watch) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Visual Studio modules cannot use background hot reload.');
+        }
+        const session = requireRunningSession();
+        const choices = session.client.session?.choices;
+        if (!model.backendAdditionChoices(state.selection, choices).some((choice) => choice.value === options.module)) {
+            throw new AgentApiError('INVALID_SELECTION', `Backend module "${options.module}" is unavailable or already selected.`);
+        }
+        if (options.runMode === 'vs' &&
+            (!choices?.visualStudioAvailable ||
+                !stackModeSupportsVisualStudio(choices.stackModes, state.selection?.stackMode))) {
+            throw new AgentApiError('INVALID_SELECTION', 'Visual Studio is not available for this session.');
+        }
+        const request = { module: options.module, runMode: options.runMode, watch: options.watch === true };
+        const result = await session.client.request('command.backend.add', request);
+        state.selection = model.applyBackendAddition(state.selection, request);
+        render();
+        return { ...result, selection: structuredClone(state.selection) };
+    }
+
+    async function agentSavePreset(options) {
+        if (!options || typeof options !== 'object' || Array.isArray(options) ||
+            Object.keys(options).some((key) => !['name', 'selection'].includes(key)) ||
+            typeof options.name !== 'string' || !options.name.trim()) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'A non-empty preset name and optional selection are required.');
+        }
+        const session = requireRunningSession();
+        const choices = session.client.session?.choices;
+        const selection = validateLaunchSelection(options.selection ?? state.selection, choices);
+        const summary = model.selectionSummary(selection, choices);
+        await setPresets(model.upsertPreset(getPresets(), {
+            name: options.name,
+            selection,
+            summary,
+        }));
+        const presetId = presetIdByName(options.name.trim());
+        await setUsage(model.recordUse(getUsage(), presetId, Date.now(), {
+            name: options.name.trim(),
+            summary,
+        }));
+        state.sessionName = options.name.trim();
+        if (session.reference) {
+            session.reference = { ...session.reference, name: state.sessionName };
+            await context.workspaceState.update(SESSION_KEY, session.reference);
+        }
+        return { preset: structuredClone(model.findPreset(getPresets(), presetId)) };
+    }
+
+    async function agentRenamePreset(options) {
+        if (!options || typeof options !== 'object' || Array.isArray(options) ||
+            Object.keys(options).some((key) => !['presetId', 'name'].includes(key)) ||
+            typeof options.presetId !== 'string' || !options.presetId ||
+            typeof options.name !== 'string' || !options.name.trim()) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'presetId and a non-empty preset name are required.');
+        }
+        const preset = model.findPreset(getPresets(), options.presetId);
+        if (!preset) throw new AgentApiError('NOT_FOUND', 'That preset no longer exists.');
+        if (model.BUILT_IN_PRESETS.includes(preset)) {
+            throw new AgentApiError('PRESET_READ_ONLY', 'Starter presets cannot be renamed.');
+        }
+        const renamed = model.renamePreset(getPresets(), preset.id, options.name);
+        const renamedPreset = renamed.find((candidate) => candidate.name === options.name.trim());
+        await setUsage(model.moveUsage(getUsage(), preset.id, renamedPreset.id));
+        await setPresets(renamed);
+        return { preset: structuredClone(renamedPreset) };
+    }
+
+    async function agentDeletePreset(options) {
+        if (!options || typeof options !== 'object' || Array.isArray(options) ||
+            Object.keys(options).some((key) => key !== 'presetId') ||
+            typeof options.presetId !== 'string' || !options.presetId) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'presetId is required.');
+        }
+        const preset = model.findPreset(getPresets(), options.presetId);
+        if (!preset) throw new AgentApiError('NOT_FOUND', 'That preset no longer exists.');
+        if (model.BUILT_IN_PRESETS.includes(preset)) {
+            throw new AgentApiError('PRESET_READ_ONLY', 'Starter presets cannot be deleted.');
+        }
+        await setUsage(model.moveUsage(getUsage(), preset.id, null));
+        await setPresets(model.removePreset(getPresets(), preset.id));
+        return { deleted: true, presetId: preset.id };
+    }
+
+    async function agentWaitFor(options = {}) {
+        if (!options || typeof options !== 'object' || Array.isArray(options)) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Wait options must be an object.');
+        }
+        if (Object.keys(options).some((key) => !['targetIds', 'targets', 'status', 'timeoutMs'].includes(key))) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Wait options contain unsupported fields.');
+        }
+        const targetIds = options.targetIds ?? options.targets;
+        if (targetIds !== undefined &&
+            (!Array.isArray(targetIds) || targetIds.length === 0 || targetIds.some((targetId) => typeof targetId !== 'string'))) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'targets must be an array of target IDs.');
+        }
+        const status = options.status ?? 'ready';
+        const allowedStatuses = new Set(['starting', 'restarting', 'ready', 'rebuilding', 'failed', 'stopped']);
+        if (typeof status !== 'string' || !allowedStatuses.has(status)) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'Unsupported target status.');
+        }
+        const timeoutMs = options.timeoutMs ?? 30_000;
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) {
+            throw new AgentApiError('INVALID_ARGUMENT', 'timeoutMs must be between 1 and 120000.');
+        }
+        const session = requireRunningSession();
+        const ids = targetIds ? [...new Set(targetIds)] : null;
+        const check = () => {
+            const targets = state.snapshot?.targets ?? [];
+            if (ids && state.snapshot && ids.some((targetId) => targets.some((target) => target.id === targetId) === false)) {
+                throw new AgentApiError('NOT_FOUND', 'A requested target does not exist in the launcher session.');
+            }
+            const selected = ids ? ids.map((targetId) => targets.find((target) => target.id === targetId)) : targets;
+            const failed = selected.filter((target) => target?.status === 'failed');
+            if (failed.length > 0 && status !== 'failed') {
+                throw new AgentApiError('TARGET_FAILED', `${failed.map((target) => target.label || target.id).join(', ')} failed before reaching "${status}".`, { retryable: true });
+            }
+            return selected.length > 0 && selected.every((target) => target?.status === status)
+                ? selected
+                : null;
+        };
+        const ready = check();
+        if (ready) return { targets: structuredClone(ready) };
+
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let dispose = () => {};
+            const timer = setTimeout(() => {
+                finish(new AgentApiError('TIMEOUT', `Timed out waiting for target status "${status}".`, { retryable: true }));
+            }, timeoutMs);
+            const finish = (error, targets) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                dispose();
+                if (error) reject(error);
+                else resolve({ targets: structuredClone(targets) });
+            };
+            const onState = () => {
+                try {
+                    const matched = check();
+                    if (matched) finish(null, matched);
+                } catch (error) {
+                    finish(error);
+                }
+            };
+            dispose = session.client.onState(onState);
+            if (settled) dispose();
+        });
+    }
+
+    const agentApi = createAgentApi({
+        getRevision: () => {
+            getAgentState();
+            return agentRevision;
+        },
+        getState: () => structuredClone(getAgentState()),
+        getChoices: () => structuredClone(activeSession?.client.session?.choices ?? null),
+        getPresets: () => structuredClone([...getPresets(), ...model.BUILT_IN_PRESETS]),
+        getLogs: (options) => {
+            if (options !== undefined && (!options || typeof options !== 'object' || Array.isArray(options))) {
+                throw new AgentApiError('INVALID_ARGUMENT', 'Log options must be an object.');
+            }
+            if (options && Object.keys(options).some((key) => !['since', 'limit', 'targetId'].includes(key))) {
+                throw new AgentApiError('INVALID_ARGUMENT', 'Log options contain unsupported fields.');
+            }
+            return logs.read(options);
+        },
+        launch: agentLaunch,
+        target: agentTarget,
+        restartAll: () => requireRunningSession().client.request('command.session.restart-all'),
+        stop: () => requireSession().client.request('command.session.shutdown', {
+            cause: 'quit',
+            reason: 'Stopped by agent through VS Code',
+        }),
+        addBackend: agentAddBackend,
+        savePreset: agentSavePreset,
+        renamePreset: agentRenamePreset,
+        deletePreset: agentDeletePreset,
+        waitFor: agentWaitFor,
+        getControlPolicy: () => vscode.workspace.getConfiguration('ccPortalLauncher').get('agent.control', 'ask'),
+        approve: async (operation) => {
+            const labels = {
+                launch: 'launch portal processes',
+                target: 'control a portal target',
+                restartAll: 'restart all portal targets',
+                stop: 'stop the launcher session',
+                addBackend: 'add a backend module',
+                savePreset: 'save a launcher preset',
+                renamePreset: 'rename a launcher preset',
+                deletePreset: 'delete a launcher preset',
+            };
+            const choice = await vscode.window.showWarningMessage(
+                `Allow an agent to ${labels[operation] ?? 'change the launcher session'}?`,
+                { modal: true },
+                'Allow Once',
+            );
+            return choice === 'Allow Once';
+        },
+    });
+
+    const agentCommands = Object.fromEntries(
+        Object.entries(agentApi)
+            .filter(([name]) => name !== 'version')
+            .map(([name, handler]) => [`agent.${name}`, handler]),
+    );
+    try {
+        await registerAgentMcpProvider(context, agentApi, clientInfo, output);
+    } catch (error) {
+        output.error(`Could not register the Portal Launcher MCP server: ${error?.message || String(error)}`);
+    }
 
     async function handleWebviewMessage(message) {
         if (message?.type === 'ready') {
@@ -610,6 +964,8 @@ export async function activate(context) {
                 );
                 view.onDidChangeVisibility(render);
                 view.onDidDispose(() => {
+                    if (renderTimer) clearTimeout(renderTimer);
+                    renderTimer = undefined;
                     if (webviewView === view) webviewView = undefined;
                 });
             },
@@ -620,7 +976,7 @@ export async function activate(context) {
             },
         },
     );
-    for (const [name, handler] of Object.entries({ ...commands, ...contextCommands })) {
+    for (const [name, handler] of Object.entries({ ...commands, ...contextCommands, ...agentCommands })) {
         register(context, `ccPortalLauncher.${name}`, handler);
     }
     await setSessionContext('idle');
@@ -634,6 +990,7 @@ export async function activate(context) {
 
     // Read-only view of controller state for the integration tests (vscode.extensions.getExtension().exports).
     return {
+        agentApi,
         get phase() {
             return state.phase;
         },
@@ -669,6 +1026,44 @@ function dashboardHtml(webview, root) {
 <script nonce="${nonce}" src="${asset('dashboard.js')}"></script>
 </body>
 </html>`;
+}
+
+async function registerAgentMcpProvider(context, agentApi, clientInfo, output) {
+    if (
+        typeof vscode.lm?.registerMcpServerDefinitionProvider !== 'function' ||
+        typeof vscode.McpStdioServerDefinition !== 'function' ||
+        typeof vscode.EventEmitter !== 'function'
+    ) return;
+
+    const ipc = await createAgentIpcServer(agentApi);
+    const definitionsChanged = new vscode.EventEmitter();
+    try {
+        const provider = vscode.lm.registerMcpServerDefinitionProvider('ccPortalLauncher', {
+            onDidChangeMcpServerDefinitions: definitionsChanged.event,
+            provideMcpServerDefinitions: async () => [
+                new vscode.McpStdioServerDefinition(
+                    'CareContinuity Portal Launcher',
+                    process.execPath,
+                    [path.join(context.extensionUri.fsPath, 'dist', 'mcp-bridge.mjs')],
+                    {
+                        CC_PORTAL_AGENT_ENDPOINT: ipc.endpoint,
+                        CC_PORTAL_AGENT_TOKEN: ipc.token,
+                    },
+                ),
+            ],
+        });
+        context.subscriptions.push(provider, definitionsChanged, {
+            dispose() {
+                void ipc.close().catch((error) =>
+                    output.error(`Could not close the Portal Launcher MCP endpoint: ${error?.message || String(error)}`),
+                );
+            },
+        });
+    } catch (error) {
+        definitionsChanged.dispose();
+        await ipc.close();
+        throw error;
+    }
 }
 
 function resolveHostPath(context, hostUri) {
@@ -944,13 +1339,17 @@ async function promptPresetName(value = '', title = 'Save as preset') {
 }
 
 function requireSession() {
-    if (!activeSession?.launched) throw new Error('No launcher session is running.');
+    if (!activeSession?.launched) {
+        throw new AgentApiError('SESSION_NOT_RUNNING', 'No launcher session is running.');
+    }
     return activeSession;
 }
 
 function requireRunningSession() {
     const session = requireSession();
-    if (session.client.lastSnapshot?.isShuttingDown) throw new Error('The launcher session is stopping.');
+    if (session.client.lastSnapshot?.isShuttingDown) {
+        throw new AgentApiError('SESSION_STOPPING', 'The launcher session is stopping.');
+    }
     return session;
 }
 

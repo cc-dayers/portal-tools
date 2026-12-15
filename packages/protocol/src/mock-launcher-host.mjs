@@ -109,6 +109,7 @@ export function createMockLauncherHost({
     let finished = false;
     let runningSelection = null;
     let lastSnapshot = null;
+    let messageSequence = 0;
     const recentLogs = [];
     let timers = [];
     let resolveDone;
@@ -123,7 +124,7 @@ export function createMockLauncherHost({
             recentLogs.push(payload);
             if (recentLogs.length > 500) recentLogs.shift();
         }
-        const message = { protocol: PROTOCOL, version: PROTOCOL_VERSION, type, payload };
+        const message = { protocol: PROTOCOL, version: PROTOCOL_VERSION, type, seq: ++messageSequence, payload };
         if (requestId) message.requestId = requestId;
         output.write(`${JSON.stringify(message)}\n`);
     }

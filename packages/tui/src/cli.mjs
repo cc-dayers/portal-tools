@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { runPortalConfigTui } from './config-tui.mjs';
 import { runPortalDashboard } from './dashboard-tui.mjs';
 import { PROTOCOL, PROTOCOL_VERSION, connectToLauncherHost, ensureLauncherSetup, stackModeSupportsVisualStudio } from '@cc-dayers/portal-protocol';
+import { validateLaunchSelection } from '@cc-dayers/portal-protocol/selection';
 import { connectToStoredLauncherSession, forgetStoredLauncherSession } from '@cc-dayers/portal-protocol/session-store';
 
 import { createDashboardLauncherAdapter } from './dashboard-adapter.mjs';
@@ -120,6 +121,14 @@ export function toLauncherSelection(config) {
         verbose: config?.verbose ?? false,
         autoOpen: config?.autoOpen ?? true,
     };
+}
+
+function hasSelectionChoices(choices, selection) {
+    const required = ['portals', 'stackModes', 'existingServerModes'];
+    if (selection?.stackMode?.startsWith('fullstack-')) {
+        required.push('backendModules', 'backendRunModes');
+    }
+    return required.every((key) => Array.isArray(choices?.[key]));
 }
 
 // Visual Studio is offered when adding a backend only if it is installed and the launched
@@ -239,9 +248,12 @@ export async function run(args = process.argv.slice(2)) {
             if (!selectedConfig) {
                 return await client.shutdown('cancel', 'configuration cancelled');
             }
+            const selection = toLauncherSelection(selectedConfig);
             launchPayload = {
                 source: 'selection',
-                selection: toLauncherSelection(selectedConfig),
+                selection: hasSelectionChoices(session.choices, selection)
+                    ? validateLaunchSelection(selection, session.choices)
+                    : selection,
             };
         }
 

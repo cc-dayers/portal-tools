@@ -8,6 +8,7 @@ import { expect, test, vi } from 'vitest';
 import {
     PROTOCOL,
     PROTOCOL_VERSION,
+    LauncherCommandError,
     createProtocolClient,
     stackModeSupportsVisualStudio,
     ensureLauncherSetup,
@@ -72,6 +73,33 @@ test('protocol client sends the configured client identity during the handshake'
     hostOutput.write(serverMessage('response.ok', 2, {}, requests[0].requestId));
     hostOutput.write(serverMessage('event.session-ready', 3, { configurationRequired: false }));
     await connectPromise;
+    client.close();
+});
+
+test('state revisions count only state events and command errors retain host metadata', async () => {
+    const hostOutput = new PassThrough();
+    const hostInput = new PassThrough();
+    const requests = collectJson(hostInput);
+    const client = createProtocolClient({ input: hostOutput, output: hostInput });
+    hostOutput.write(serverMessage('server.hello', 1, { supportedVersions: [1] }));
+    const connected = client.connect();
+    await waitFor(() => requests.length === 1);
+    hostOutput.write(serverMessage('response.ok', 2, {}, requests[0].requestId));
+    hostOutput.write(serverMessage('event.session-ready', 3, { configurationRequired: false }));
+    await connected;
+    expect(client.stateRevision).toBe(0);
+
+    hostOutput.write(serverMessage('event.state', 4, { targets: [] }));
+    expect(client.stateRevision).toBe(1);
+    const request = client.request('command.target.restart', { targetId: 'sso' });
+    await waitFor(() => requests.length === 2);
+    hostOutput.write(serverMessage('response.error', 5, {
+        code: 'TARGET_BUSY', message: 'Target is restarting.', retryable: true,
+    }, requests[1].requestId));
+    const error = await request.catch((caught) => caught);
+    expect(error).toBeInstanceOf(LauncherCommandError);
+    expect(error).toMatchObject({ code: 'TARGET_BUSY', retryable: true, message: 'Target is restarting.' });
+    expect(client.stateRevision).toBe(1);
     client.close();
 });
 

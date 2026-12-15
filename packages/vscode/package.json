@@ -2,7 +2,7 @@
     "name": "cc-portal-launcher-vscode",
     "displayName": "CareContinuity Portal Launcher (Experimental)",
     "description": "VS Code dashboard for the CareContinuity portal launcher.",
-    "version": "0.1.9",
+    "version": "0.2.0",
     "private": true,
     "publisher": "cc-dayers",
     "icon": "resources/icon.png",
@@ -12,7 +12,7 @@
         "directory": "packages/vscode"
     },
     "engines": {
-        "vscode": "^1.85.0"
+        "vscode": "^1.101.0"
     },
     "categories": [
         "Other"
@@ -45,10 +45,86 @@
                     "default": "full",
                     "scope": "application",
                     "description": "How presets are displayed in the Portal Launcher dashboard."
+                },
+                "ccPortalLauncher.agent.control": {
+                    "type": "string",
+                    "enum": [
+                        "off",
+                        "ask",
+                        "allow"
+                    ],
+                    "default": "ask",
+                    "scope": "application",
+                    "description": "Whether agents may control the Portal Launcher. Ask requires approval for each change; Allow enables agent mutations."
                 }
             }
         },
         "commands": [
+            {
+                "command": "ccPortalLauncher.agent.getState",
+                "title": "Agent API: Get State",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.getChoices",
+                "title": "Agent API: Get Choices",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.getPresets",
+                "title": "Agent API: Get Presets",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.getLogs",
+                "title": "Agent API: Get Logs",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.launch",
+                "title": "Agent API: Launch",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.target",
+                "title": "Agent API: Control Target",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.restartAll",
+                "title": "Agent API: Restart All",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.stop",
+                "title": "Agent API: Stop Session",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.addBackend",
+                "title": "Agent API: Add Backend",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.savePreset",
+                "title": "Agent API: Save Preset",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.renamePreset",
+                "title": "Agent API: Rename Preset",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.deletePreset",
+                "title": "Agent API: Delete Preset",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.agent.waitFor",
+                "title": "Agent API: Wait For Target",
+                "category": "Portal Launcher"
+            },
             {
                 "command": "ccPortalLauncher.checkForUpdates",
                 "title": "Check for Updates",
@@ -154,6 +230,12 @@
                 "category": "Portal Launcher"
             }
         ],
+        "mcpServerDefinitionProviders": [
+            {
+                "id": "ccPortalLauncher",
+                "label": "CareContinuity Portal Launcher"
+            }
+        ],
         "viewsContainers": {
             "activitybar": [
                 {
@@ -198,6 +280,58 @@
                 }
             ],
             "commandPalette": [
+                {
+                    "command": "ccPortalLauncher.agent.getState",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.getChoices",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.getPresets",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.getLogs",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.launch",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.target",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.restartAll",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.stop",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.addBackend",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.savePreset",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.renamePreset",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.deletePreset",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.agent.waitFor",
+                    "when": "false"
+                },
                 {
                     "command": "ccPortalLauncher.savePreset",
                     "when": "ccPortalLauncher.session == running"
@@ -316,17 +450,20 @@
     },
     "scripts": {
         "build": "node esbuild.mjs",
-        "check": "node --check src/extension.mjs && node --check src/extension-updates.mjs && node --check src/launcher-model.mjs && node --check resources/webview/dashboard.js && node --check esbuild.mjs",
+        "check": "node --check src/extension.mjs && node --check src/agent-api.mjs && node --check src/agent-ipc.mjs && node --check src/mcp-bridge.mjs && node --check src/extension-updates.mjs && node --check src/launcher-model.mjs && node --check resources/webview/dashboard.js && node --check esbuild.mjs && tsc --noEmit -p tsconfig.json",
         "vscode:prepublish": "node esbuild.mjs --production",
         "package": "vsce package --no-dependencies --skip-license",
         "test:integration": "node esbuild.mjs && vscode-test"
     },
     "devDependencies": {
         "@cc-dayers/portal-protocol": "workspace:*",
+        "@modelcontextprotocol/sdk": "^1.32.2",
+        "@types/node": "^20.19.0",
         "@vscode/codicons": "0.0.46-24",
         "@vscode/test-cli": "^0.0.15",
         "@vscode/test-electron": "^3.1.0",
         "@vscode/vsce": "^4.0.0",
-        "esbuild": "^0.28.2"
+        "esbuild": "^0.28.2",
+        "typescript": "^5.9.3"
     }
 }

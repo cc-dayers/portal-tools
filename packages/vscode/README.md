@@ -50,12 +50,44 @@ backend as a card with live status and the actions that state allows.
 - The Activity Bar badge counts failed targets, and logs go to the
   **CareContinuity Portal Launcher** output channel.
 
-The extension activates when its view is opened or one of its commands is run,
-starts no launcher processes until you launch, and requires a trusted workspace.
+The extension activates when its view, a command, or its MCP provider is
+requested; it starts no launcher processes until you launch and requires a
+trusted workspace.
 Older application hosts without the optional `persistentSession` capability keep
 the original shutdown-on-deactivation behavior. The host and extension changes
 must both be installed for reload recovery; this does not recover sessions after
 a computer restart or a launcher-host crash.
+
+## Agent control
+
+The extension exposes a versioned `agentApi` from its VS Code extension exports
+and equivalent hidden `ccPortalLauncher.agent.*` commands. It also registers
+**CareContinuity Portal Launcher** as an MCP server for Copilot sessions connected
+to this VS Code window. The MCP tools can read state, host choices, presets, and
+recent logs; launch saved configurations or validated selections; wait for target
+statuses; control targets; restart or stop a session; and add a backend module.
+Agents can also save, rename, and delete custom presets; built-in starter presets
+remain read-only.
+
+Agent mutations follow `ccPortalLauncher.agent.control`:
+
+- `ask` (default) requires an explicit **Allow Once** confirmation for each
+  mutation.
+- `allow` enables mutations without an extra confirmation.
+- `off` disables mutations; read-only tools remain available.
+
+Selections are checked against choices supplied by the launcher host. The agent
+API does not accept arbitrary commands or paths. Returned log entries have ANSI
+and control characters removed and are marked as untrusted process output.
+The extension's MCP registration depends on the connected VS Code extension
+host; it is not a standalone Copilot CLI server.
+
+Agent API v1 returns `{ ok: true, data, revision }` or
+`{ ok: false, error: { code, message, retryable }, revision }`. The revision
+tracks launcher state, not log position. For `portals_logs`, pass the last
+entry's `cursor` as `since` to page through results. The top-level log
+`data.cursor` is the newest global cursor, even when a filter or limit applies.
+`data.dropped` counts entries evicted since the requested cursor.
 
 ### First launch on a fresh checkout
 
@@ -133,7 +165,12 @@ corepack yarn test:integration   # build, then run the tests in VS Code Insiders
 corepack yarn package            # production .vsix
 ```
 
-Unit tests for the view model run with the repository's `corepack yarn test`.
+The repository's `corepack yarn test` includes the view model and agent
+contract tests. [The MCP tests](test/mcp-bridge.test.mjs) launch a local
+stdio bridge, validate example requests against its advertised schemas, and
+route them through IPC to the versioned API without starting portal processes.
+When adding a tool, add a matching v1 example and test its controller behavior
+in [the extension tests](test/extension.test.mjs).
 Integration tests use `@vscode/test-cli` with the mock host as the workspace's
 launcher. They run in a downloaded VS Code Insiders, because command-line test
 runs cannot share a running VS Code Stable instance.

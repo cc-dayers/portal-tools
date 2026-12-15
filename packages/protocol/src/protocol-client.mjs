@@ -8,6 +8,15 @@ const MAX_LINE_CHARS = 1_048_576;
 const MAX_BUFFERED_LOGS = 500;
 const REQUEST_TIMEOUT_MS = 10_000;
 
+export class LauncherCommandError extends Error {
+    constructor(payload = {}) {
+        super(payload.message || 'Launcher command failed.');
+        this.name = 'LauncherCommandError';
+        this.code = typeof payload.code === 'string' ? payload.code : 'COMMAND_FAILED';
+        this.retryable = payload.retryable === true;
+    }
+}
+
 // Stack-mode choices may carry the optional `supportsVisualStudio: false` field;
 // hosts that omit it allow Visual Studio, so older hosts keep their behaviour.
 export function stackModeSupportsVisualStudio(stackModeChoices, stackMode) {
@@ -113,6 +122,7 @@ export function createProtocolClient({
     let hello = null;
     let session = null;
     let lastSnapshot = null;
+    let stateRevision = 0;
     let closed = false;
     let sessionEnded = false;
     let resolveExit;
@@ -183,7 +193,7 @@ export function createProtocolClient({
             pending.delete(message.requestId);
             clearTimeout(request.timer);
             if (message.type === 'response.ok') request.resolve(message.payload);
-            else request.reject(new Error(message.payload?.message || 'Launcher command failed.'));
+            else request.reject(new LauncherCommandError(message.payload));
             return;
         }
 
@@ -192,6 +202,7 @@ export function createProtocolClient({
             resolveSession(message.payload);
         } else if (message.type === 'event.state') {
             lastSnapshot = message.payload;
+            stateRevision += 1;
             events.emit('state', message.payload);
         } else if (message.type === 'event.log') {
             if (events.listenerCount('log') === 0) {
@@ -303,6 +314,9 @@ export function createProtocolClient({
         },
         get lastSnapshot() {
             return lastSnapshot;
+        },
+        get stateRevision() {
+            return stateRevision;
         },
         get exitPromise() {
             return exitPromise;

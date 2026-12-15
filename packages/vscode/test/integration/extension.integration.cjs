@@ -41,6 +41,26 @@ describe('Portal Launcher extension', () => {
         assert.equal(extension.exports.snapshot, null);
     });
 
+    it('exposes the versioned read-only agent API and hidden agent commands', async () => {
+        const state = await extension.exports.agentApi.getState();
+        assert.equal(extension.exports.agentApi.version, 1);
+        assert.equal(state.ok, true);
+        assert.equal(state.data.phase, 'idle');
+        assert.equal(state.data.running, false);
+        const commands = await vscode.commands.getCommands(true);
+        assert.ok(commands.includes('ccPortalLauncher.agent.getState'));
+        assert.ok(commands.includes('ccPortalLauncher.agent.launch'));
+    });
+
+    it('contributes the connected-editor MCP provider API', async () => {
+        assert.equal(typeof vscode.lm?.registerMcpServerDefinitionProvider, 'function');
+        assert.equal(typeof vscode.McpStdioServerDefinition, 'function');
+        assert.deepEqual(extension.packageJSON.contributes.mcpServerDefinitionProviders, [{
+            id: 'ccPortalLauncher',
+            label: 'CareContinuity Portal Launcher',
+        }]);
+    });
+
     it('reads compact/full display from VS Code user settings without launching', async () => {
         await vscode.commands.executeCommand('ccPortalLauncher.showSettings');
         assert.equal(extension.exports.phase, 'idle');
@@ -83,22 +103,46 @@ describe('Portal Launcher extension', () => {
         }
     });
 
-    it('launches the saved configuration, reaches ready, and returns to idle after Stop All', async () => {
+    it('reports the saved launch, readiness, logs and Stop All through the agent API', async () => {
+        const agent = extension.exports.agentApi;
+        const idle = await agent.getState();
+        const before = await agent.getLogs();
+        let running;
         await vscode.commands.executeCommand('ccPortalLauncher.launchSaved');
-        assert.equal(extension.exports.phase, 'running');
+        try {
+            assert.equal(extension.exports.phase, 'running');
+            const ready = await vscode.commands.executeCommand('ccPortalLauncher.agent.waitFor', { timeoutMs: 10000 });
+            assert.equal(ready.ok, true, ready.error?.message);
+            assert.ok(ready.revision > idle.revision);
+            assert.ok(ready.data.targets.length > 0);
+            assert.ok(ready.data.targets.every((target) => target.status === 'ready'));
+            running = await agent.getState();
+            assert.equal(running.revision, ready.revision);
+            assert.deepEqual(running.data.snapshot.targets, ready.data.targets);
 
-        await waitFor(() => {
-            const targets = extension.exports.snapshot?.targets ?? [];
-            return targets.length > 0 && targets.every((target) => target.status === 'ready');
-        }, 'every mock target to become ready');
+            const targetId = ready.data.targets[0].id;
+            const logs = await vscode.commands.executeCommand('ccPortalLauncher.agent.getLogs', {
+                since: before.data.cursor, targetId,
+            });
+            assert.equal(logs.ok, true, logs.error?.message);
+            assert.ok(logs.data.entries.length > 0);
+            assert.ok(logs.data.entries.every((entry) => entry.targetId === targetId && entry.untrusted === true));
 
-        await vscode.commands.executeCommand('ccPortalLauncher.showSettings');
-        assert.equal(extension.exports.phase, 'running');
-        assert.ok(extension.exports.snapshot.targets.every((target) => target.status === 'ready'));
-
-        await vscode.commands.executeCommand('ccPortalLauncher.stopAll');
+            await vscode.commands.executeCommand('ccPortalLauncher.showSettings');
+            assert.equal(extension.exports.phase, 'running');
+            assert.ok(extension.exports.snapshot.targets.every((target) => target.status === 'ready'));
+        } finally {
+            await vscode.commands.executeCommand('ccPortalLauncher.stopAll');
+        }
         await waitFor(() => extension.exports.phase === 'idle', 'the session to exit');
         assert.equal(extension.exports.snapshot, null);
+        const stopped = await agent.getState();
+        assert.ok(stopped.revision > running.revision);
+        assert.equal(stopped.data.running, false);
+        assert.equal(stopped.data.connected, false);
+        assert.equal(stopped.data.snapshot, null);
+        const waiting = await agent.waitFor();
+        assert.equal(waiting.error.code, 'SESSION_NOT_RUNNING');
     });
 
     it('launches a starter preset with every portal the host offers', async () => {
