@@ -9,6 +9,7 @@ import { AgentApiError, createAgentApi, createLogBuffer } from './agent-api.mjs'
 import { createAgentIpcServer } from './agent-ipc.mjs';
 import * as model from './launcher-model.mjs';
 import { createUpdateCommand } from './extension-updates.mjs';
+import { createStashCommands } from './stash-commands.mjs';
 
 const VIEW_ID = 'ccPortalLauncher.dashboard';
 const PRESETS_KEY = 'ccPortalLauncher.presets';
@@ -976,7 +977,7 @@ export async function activate(context) {
             },
         },
     );
-    for (const [name, handler] of Object.entries({ ...commands, ...contextCommands, ...agentCommands })) {
+    for (const [name, handler] of Object.entries({ ...commands, ...contextCommands, ...agentCommands, ...createStashCommands(output) })) {
         register(context, `ccPortalLauncher.${name}`, handler);
     }
     await setSessionContext('idle');

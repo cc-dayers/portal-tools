@@ -47,6 +47,9 @@ backend as a card with live status and the actions that state allows.
   session** removes only the connection reference after confirmation; it does
   not stop surviving processes. Stop those separately before launching again.
   Sessions started before this feature was installed cannot be reattached.
+- **Stash from Source Control.** Right-click one or more changed files and choose
+  **Stash Changes** to stash just those files, or **Stash Changes As…** to edit
+  the name first. See [Stashing files](#stashing-files).
 - The Activity Bar badge counts failed targets, and logs go to the
   **CareContinuity Portal Launcher** output channel.
 
@@ -57,6 +60,20 @@ Older application hosts without the optional `persistentSession` capability keep
 the original shutdown-on-deactivation behavior. The host and extension changes
 must both be installed for reload recovery; this does not recover sessions after
 a computer restart or a launcher-host crash.
+
+## Stashing files
+
+The stash entries appear in the Source Control file menu of any Git repository;
+they do not need a launcher session. Selected files are stashed with their
+staged, unstaged, and untracked changes, and everything else is left as it was,
+including other staged files.
+
+The automatic name lists the files, grouping those that share a name, and Git
+puts the branch in front: `On main: Field.{js,scss,test.js}, fieldMappings.js`.
+Restore with VS Code's **Source Control > … > Stash > Pop Stash**. A pop brings
+the changes back, though a file that was staged may return unstaged. Unsaved
+editors are saved first, after you confirm. Files with merge conflicts cannot be
+stashed.
 
 ## Agent control
 

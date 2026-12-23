@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const vscode = require('vscode');
@@ -143,6 +144,35 @@ describe('Portal Launcher extension', () => {
         assert.equal(stopped.data.snapshot, null);
         const waiting = await agent.waitFor();
         assert.equal(waiting.error.code, 'SESSION_NOT_RUNNING');
+    });
+
+    it('stashes only the selected files through the built-in Git extension', async () => {
+        const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'portal-stash-')));
+        const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+        try {
+            git('init', '-q', '-b', 'feature/demo');
+            git('config', 'user.name', 'Test');
+            git('config', 'user.email', 'test@example.invalid');
+            await fs.writeFile(path.join(root, 'Field.js'), 'one\n');
+            await fs.writeFile(path.join(root, 'other.js'), 'one\n');
+            git('add', '.');
+            git('commit', '-qm', 'initial');
+            await fs.writeFile(path.join(root, 'Field.js'), 'two\n');
+            await fs.writeFile(path.join(root, 'Field.test.js'), 'new\n');
+            await fs.writeFile(path.join(root, 'other.js'), 'two\n');
+            git('add', 'other.js');
+
+            const api = (await vscode.extensions.getExtension('vscode.git').activate()).getAPI(1);
+            assert.ok(await api.openRepository(vscode.Uri.file(root)), 'expected Git to open the repository');
+            const resource = (file) => ({ resourceUri: vscode.Uri.file(path.join(root, file)) });
+            await vscode.commands.executeCommand('ccPortalLauncher.stash.selected', resource('Field.js'), resource('Field.test.js'));
+
+            assert.equal(git('stash', 'list').trim(), 'stash@{0}: On feature/demo: Field.{js,test.js}');
+            assert.equal(git('status', '--porcelain').trim(), 'M  other.js');
+        } finally {
+            // Git in the test instance may still hold the folder for a moment on Windows.
+            await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        }
     });
 
     it('launches a starter preset with every portal the host offers', async () => {

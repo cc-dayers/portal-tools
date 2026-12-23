@@ -2,7 +2,7 @@
     "name": "cc-portal-launcher-vscode",
     "displayName": "CareContinuity Portal Launcher (Experimental)",
     "description": "VS Code dashboard for the CareContinuity portal launcher.",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "private": true,
     "publisher": "cc-dayers",
     "icon": "resources/icon.png",
@@ -123,6 +123,16 @@
             {
                 "command": "ccPortalLauncher.agent.waitFor",
                 "title": "Agent API: Wait For Target",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.stash.selected",
+                "title": "Stash Changes",
+                "category": "Portal Launcher"
+            },
+            {
+                "command": "ccPortalLauncher.stash.selectedAs",
+                "title": "Stash Changes As…",
                 "category": "Portal Launcher"
             },
             {
@@ -279,7 +289,27 @@
                     "group": "navigation@3"
                 }
             ],
+            "scm/resourceState/context": [
+                {
+                    "command": "ccPortalLauncher.stash.selected",
+                    "when": "scmProvider == git && scmResourceGroup != merge",
+                    "group": "1_stash@1"
+                },
+                {
+                    "command": "ccPortalLauncher.stash.selectedAs",
+                    "when": "scmProvider == git && scmResourceGroup != merge",
+                    "group": "1_stash@2"
+                }
+            ],
             "commandPalette": [
+                {
+                    "command": "ccPortalLauncher.stash.selected",
+                    "when": "false"
+                },
+                {
+                    "command": "ccPortalLauncher.stash.selectedAs",
+                    "when": "false"
+                },
                 {
                     "command": "ccPortalLauncher.agent.getState",
                     "when": "false"
@@ -450,7 +480,7 @@
     },
     "scripts": {
         "build": "node esbuild.mjs",
-        "check": "node --check src/extension.mjs && node --check src/agent-api.mjs && node --check src/agent-ipc.mjs && node --check src/mcp-bridge.mjs && node --check src/extension-updates.mjs && node --check src/launcher-model.mjs && node --check resources/webview/dashboard.js && node --check esbuild.mjs && tsc --noEmit -p tsconfig.json",
+        "check": "node --check src/extension.mjs && node --check src/agent-api.mjs && node --check src/agent-ipc.mjs && node --check src/mcp-bridge.mjs && node --check src/extension-updates.mjs && node --check src/launcher-model.mjs && node --check src/git-stash.mjs && node --check src/stash-commands.mjs && node --check resources/webview/dashboard.js && node --check esbuild.mjs && tsc --noEmit -p tsconfig.json",
         "vscode:prepublish": "node esbuild.mjs --production",
         "package": "vsce package --no-dependencies --skip-license",
         "test:integration": "node esbuild.mjs && vscode-test"
